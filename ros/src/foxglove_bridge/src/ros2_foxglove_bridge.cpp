@@ -956,27 +956,29 @@ void FoxgloveBridge::handleServiceRequest(const foxglove::ServiceRequest& reques
   RCLCPP_DEBUG(this->get_logger(), "Received a request for service %s",
                request.service_name.c_str());
 
-  std::lock_guard<std::mutex> lock(_servicesMutex);
-  auto serviceIt = _advertisedServices.find(request.service_name);
-  if (serviceIt == _advertisedServices.end()) {
-    std::string errorMessage = "Service " + request.service_name + " does not exist";
-    RCLCPP_ERROR(this->get_logger(), "%s", errorMessage.c_str());
-    std::move(responder).respondError(errorMessage);
-    return;
+  const std::string& serviceName = request.service_name;
+  GenericClient::SharedPtr client;
+  {
+    std::lock_guard<std::mutex> lock(_servicesMutex);
+    if (_advertisedServices.find(serviceName) == _advertisedServices.end()) {
+      std::string errorMessage = "Service " + serviceName + " does not exist";
+      RCLCPP_ERROR(this->get_logger(), "%s", errorMessage.c_str());
+      std::move(responder).respondError(errorMessage);
+      return;
+    }
+
+    auto clientIt = _serviceClients.find(serviceName);
+    if (clientIt == _serviceClients.end()) {
+      std::string errorMessage =
+        "Service " + serviceName + " is advertised but no client exists for it";
+      RCLCPP_ERROR(this->get_logger(), "%s", errorMessage.c_str());
+      std::move(responder).respondError(errorMessage);
+      return;
+    }
+    client = clientIt->second;
   }
 
-  const auto& [serviceName, serviceType] = *serviceIt;
-
-  if (_serviceClients.find(serviceName) == _serviceClients.end()) {
-    std::string errorMessage =
-      "Service " + request.service_name + " is advertised but no client exists for it";
-    RCLCPP_ERROR(this->get_logger(), "%s", errorMessage.c_str());
-    std::move(responder).respondError(errorMessage);
-    return;
-  }
-
-  auto client = _serviceClients.at(serviceName);
-  if (!client->wait_for_service(1s)) {
+  if (!client->service_is_ready()) {
     std::string errorMessage = "Service " + serviceName + " is not available";
     RCLCPP_ERROR(this->get_logger(), "%s", errorMessage.c_str());
     std::move(responder).respondError(errorMessage);
