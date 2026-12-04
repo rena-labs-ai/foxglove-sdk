@@ -690,6 +690,50 @@ TEST_F(ServiceTest, testCallNonexistentService) {
   EXPECT_EQ(failureMsg["callId"].get<uint32_t>(), request.callId);
 }
 
+TEST_F(ServiceTest, testCallsToAnUnreachableServiceFailAtOnce) {
+  const std::string unreachableName = "/unreachable_service";
+  rmw_qos_profile_t bestEffort = rmw_qos_profile_services_default;
+  bestEffort.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+  auto unreachable = _node->create_service<std_srvs::srv::SetBool>(
+    unreachableName,
+    [](std::shared_ptr<std_srvs::srv::SetBool::Request>,
+       std::shared_ptr<std_srvs::srv::SetBool::Response>) {},
+    bestEffort);
+
+  auto client = std::make_shared<foxglove::test::Client<websocketpp::config::asio_client>>();
+  auto serviceFuture = client->waitForService(unreachableName);
+  ASSERT_EQ(std::future_status::ready, client->connect(URI).wait_for(ONE_SECOND));
+  ASSERT_EQ(std::future_status::ready, serviceFuture.wait_for(DEFAULT_TIMEOUT));
+  const foxglove::test::Service service = serviceFuture.get();
+
+  constexpr size_t CALLS = 10;
+  std::mutex failuresMutex;
+  std::vector<std::string> failures;
+  std::promise<void> allFailed;
+  auto allFailedFuture = allFailed.get_future();
+  client->setTextMessageHandler([&](const std::string& payload) {
+    const auto msg = nlohmann::json::parse(payload);
+    if (msg["op"].get<std::string>() != "serviceCallFailure") return;
+    std::lock_guard<std::mutex> lock(failuresMutex);
+    failures.push_back(msg["message"].get<std::string>());
+    if (failures.size() == CALLS) allFailed.set_value();
+  });
+
+  for (uint32_t call = 0; call < CALLS; ++call) {
+    foxglove::test::ServiceRequest request;
+    request.serviceId = service.id;
+    request.callId = call;
+    request.encoding = "cdr";
+    client->sendServiceRequest(request);
+  }
+
+  ASSERT_EQ(std::future_status::ready, allFailedFuture.wait_for(std::chrono::seconds(2)));
+  std::lock_guard<std::mutex> lock(failuresMutex);
+  for (const auto& failure : failures) {
+    EXPECT_EQ(failure, "Service " + unreachableName + " is not available");
+  }
+}
+
 TEST(SmokeTest, receiveMessagesOfMultipleTransientLocalPublishers) {
   const std::string topicName = "/latched";
   auto node = rclcpp::Node::make_shared("node");
